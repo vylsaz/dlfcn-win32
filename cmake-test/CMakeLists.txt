@@ -9,6 +9,8 @@ find_package(dlfcn-win32 REQUIRED)
 
 add_library(testdll SHARED ../tests/testdll.c)
 set_target_properties(testdll PROPERTIES PREFIX "")
+add_library(testdll_utf8 SHARED ../tests/testdll.c)
+set_target_properties(testdll_utf8 PROPERTIES PREFIX "" OUTPUT_NAME "测试dll")
 add_library(testdll2 SHARED ../tests/testdll2.c)
 set_target_properties(testdll2 PROPERTIES PREFIX "")
 target_link_libraries(testdll2 dlfcn-win32::dl)

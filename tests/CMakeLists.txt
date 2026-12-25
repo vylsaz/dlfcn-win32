@@ -5,6 +5,9 @@ if(WIN32)
     add_library(testdll SHARED testdll.c)
     set_target_properties(testdll PROPERTIES PREFIX "")
 
+    add_library(testdll_utf8 SHARED testdll.c)
+    set_target_properties(testdll_utf8 PROPERTIES PREFIX "" OUTPUT_NAME "测试dll")
+
     add_library(testdll2 SHARED testdll2.c)
     set_target_properties(testdll2 PROPERTIES PREFIX "")
     target_link_libraries(testdll2 dl)

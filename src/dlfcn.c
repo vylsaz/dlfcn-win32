@@ -373,6 +373,73 @@ static BOOL MyEnumProcessModules( HANDLE hProcess, HMODULE *lphModule, DWORD cb,
     return EnumProcessModulesPtr( hProcess, lphModule, cb, lpcbNeeded );
 }
 
+static DWORD wtf8_to_wtf16_filename( const char *file, WCHAR *wide )
+{
+    const unsigned char *p = (const unsigned char *) file;
+    size_t len = 0;
+    BOOL previous_high = FALSE;
+
+    while( *p )
+    {
+        unsigned int c = *p++;
+        unsigned int codepoint;
+        int remaining;
+
+        if( c < 0x80 )
+        {
+            codepoint = c;
+            remaining = 0;
+        }
+        else if( c < 0xC2 || c > 0xF4 )
+            return ERROR_NO_UNICODE_TRANSLATION;
+        else if( c < 0xE0 )
+        {
+            codepoint = c & 0x1F;
+            remaining = 1;
+        }
+        else if( c < 0xF0 )
+        {
+            if( c == 0xE0 && *p < 0xA0 )
+                return ERROR_NO_UNICODE_TRANSLATION;
+            codepoint = c & 0x0F;
+            remaining = 2;
+        }
+        else
+        {
+            if( ( c == 0xF0 && *p < 0x90 ) || ( c == 0xF4 && *p > 0x8F ) )
+                return ERROR_NO_UNICODE_TRANSLATION;
+            codepoint = c & 0x07;
+            remaining = 3;
+        }
+
+        while( remaining-- )
+        {
+            if( ( *p & 0xC0 ) != 0x80 )
+                return ERROR_NO_UNICODE_TRANSLATION;
+            codepoint = (codepoint << 6) | (*p++ & 0x3F);
+        }
+
+        /* WTF-8 permits lone surrogates, but pairs must use a four-byte sequence. */
+        if( previous_high && codepoint >= 0xDC00 && codepoint <= 0xDFFF )
+            return ERROR_NO_UNICODE_TRANSLATION;
+        previous_high = codepoint >= 0xD800 && codepoint <= 0xDBFF;
+
+        if( len + ( codepoint > 0xFFFF ? 2 : 1 ) >= MAX_PATH )
+            return ERROR_FILENAME_EXCED_RANGE;
+        if( codepoint > 0xFFFF )
+        {
+            wide[len++] = (WCHAR) (0xD800 + ((codepoint - 0x10000) >> 10));
+            wide[len++] = (WCHAR) (0xDC00 + ((codepoint - 0x10000) & 0x3FF));
+        }
+        else
+            wide[len++] = (WCHAR) codepoint;
+    }
+
+    wide[len] = L'\0';
+
+    return ERROR_SUCCESS;
+}
+
 DLFCN_EXPORT
 void *dlopen( const char *file, int mode )
 {
@@ -405,31 +472,22 @@ void *dlopen( const char *file, int mode )
     {
         HANDLE hCurrentProc;
         DWORD dwProcModsBefore, dwProcModsAfter;
-        char lpFileName[MAX_PATH];
-        size_t i, len;
+        DWORD dwWideResult;
+        WCHAR lpWFileName[MAX_PATH];
+        size_t i;
 
-        for( len = 0; ; len++ )
+        dwWideResult = wtf8_to_wtf16_filename( file, lpWFileName );
+        if( dwWideResult != ERROR_SUCCESS )
         {
-            if( file[len] == '\0' )
-                break;
-        }
-
-        if( len >= sizeof( lpFileName ) )
-        {
-            save_err_str( file, ERROR_FILENAME_EXCED_RANGE );
+            save_err_str( file, dwWideResult );
             hModule = NULL;
         }
         else
         {
             /* MSDN says backslashes *must* be used instead of forward slashes. */
-            for( i = 0; i < len; i++ )
-            {
-                if( file[i] == '/' )
-                    lpFileName[i] = '\\';
-                else
-                    lpFileName[i] = file[i];
-            }
-            lpFileName[len] = '\0';
+            for( i = 0; lpWFileName[i] != L'\0'; i++ )
+                if (lpWFileName[i] == L'/')
+                    lpWFileName[i] = L'\\';
 
             hCurrentProc = GetCurrentProcess( );
 
@@ -441,11 +499,11 @@ void *dlopen( const char *file, int mode )
              * to UNIX's search paths (start with system folders instead of current
              * folder).
              */
-            hModule = LoadLibraryExA( lpFileName, NULL, LOAD_WITH_ALTERED_SEARCH_PATH );
+            hModule = LoadLibraryExW( lpWFileName, NULL, LOAD_WITH_ALTERED_SEARCH_PATH );
 
             if( !hModule )
             {
-                save_err_str( lpFileName, GetLastError( ) );
+                save_err_str( file, GetLastError( ) );
             }
             else
             {
@@ -465,7 +523,7 @@ void *dlopen( const char *file, int mode )
                 {
                     if( !local_add( hModule ) )
                     {
-                        save_err_str( lpFileName, ERROR_NOT_ENOUGH_MEMORY );
+                        save_err_str( file, ERROR_NOT_ENOUGH_MEMORY );
                         FreeLibrary( hModule );
                         hModule = NULL;
                     }
@@ -842,12 +900,50 @@ static void *get_address_from_import_address_table( void *iat, DWORD iat_size, c
     return *(void **) ptr;
 }
 
-/* Holds module filename */
-static char module_filename[2*MAX_PATH];
+/* Each UTF-16 code unit needs at most three WTF-8 bytes. */
+static char module_filename[3*MAX_PATH];
+
+static void wtf16_to_wtf8_module_filename( const WCHAR *wide, DWORD length )
+{
+    char *out = module_filename;
+    DWORD i;
+
+    for( i = 0; i < length; i++ )
+    {
+        unsigned int c = wide[i];
+
+        /* Combine pairs, but encode lone surrogates as three bytes. */
+        if( c >= 0xD800 && c <= 0xDBFF && i + 1 < length &&
+            wide[i + 1] >= 0xDC00 && wide[i + 1] <= 0xDFFF )
+            c = 0x10000 + ((c - 0xD800) << 10) + (wide[++i] - 0xDC00);
+
+        if( c < 0x80 )
+        {
+            *out++ = (char) c;
+            continue;
+        }
+        if( c < 0x800 )
+            *out++ = (char) (0xC0 | (c >> 6));
+        else
+        {
+            if( c < 0x10000 )
+                *out++ = (char) (0xE0 | (c >> 12));
+            else
+            {
+                *out++ = (char) (0xF0 | (c >> 18));
+                *out++ = (char) (0x80 | ((c >> 12) & 0x3F));
+            }
+            *out++ = (char) (0x80 | ((c >> 6) & 0x3F));
+        }
+        *out++ = (char) (0x80 | (c & 0x3F));
+    }
+    *out = '\0';
+}
 
 static BOOL fill_info( const void *addr, Dl_info *info )
 {
     HMODULE hModule;
+    WCHAR wide[MAX_PATH];
     DWORD dwSize;
     IMAGE_EXPORT_DIRECTORY *ied;
     void *funcAddress = NULL;
@@ -858,11 +954,12 @@ static BOOL fill_info( const void *addr, Dl_info *info )
     if( hModule == NULL )
         return FALSE;
 
-    dwSize = GetModuleFileNameA( hModule, module_filename, sizeof( module_filename ) );
+    dwSize = GetModuleFileNameW( hModule, wide, MAX_PATH );
 
-    if( dwSize == 0 || dwSize == sizeof( module_filename ) )
+    if( dwSize == 0 || dwSize >= MAX_PATH )
         return FALSE;
 
+    wtf16_to_wtf8_module_filename( wide, dwSize );
     info->dli_fname = module_filename;
     info->dli_fbase = (void *) hModule;
 

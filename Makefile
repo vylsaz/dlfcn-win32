@@ -70,7 +70,7 @@ test-dladdr.exe: tests/test-dladdr.c $(TARGETS)
 test-dladdr-static.exe: tests/test-dladdr.c $(TARGETS)
 	$(CC) $(CFLAGS) -Wl,--export-all-symbols -o $@ $< libdl.a
 
-testdll.dll: tests/testdll.c
+testdll.dll 测试dll.dll: tests/testdll.c
 	$(CC) $(CFLAGS) -shared -o $@ $^
 
 testdll2.dll: tests/testdll2.c $(TARGETS)
@@ -79,7 +79,7 @@ testdll2.dll: tests/testdll2.c $(TARGETS)
 testdll3.dll: tests/testdll3.c
 	$(CC) -shared -o $@ $^
 
-test: $(TARGETS) $(TESTS) testdll.dll testdll2.dll testdll3.dll
+test: $(TARGETS) $(TESTS) testdll.dll 测试dll.dll testdll2.dll testdll3.dll
 	for test in $(TESTS); do $(WINE) $$test || exit 1; done
 
 clean::
@@ -88,7 +88,7 @@ clean::
 		libdl.dll libdl.a libdl.def libdl.dll.a libdl.lib libdl.exp \
 		tmptest.c tmptest.dll \
 		test-dladdr.exe test-dladdr-static.exe \
-		test.exe test-static.exe testdll.dll testdll2.dll testdll3.dll
+		test.exe test-static.exe testdll.dll 测试dll.dll testdll2.dll testdll3.dll
 
 distclean: clean
 	rm -f config.mak

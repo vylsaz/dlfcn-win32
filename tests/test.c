@@ -55,7 +55,8 @@
                     }                  \
                 } while( 0 )
 
-/* This is what this test does:
+/* Test sequence in main:
+ * - Load a UTF-8 DLL and verify its export and filename
  * - Open library with RTLD_GLOBAL
  * - Get global object
  * - Get symbol from library through library object <- works
@@ -80,6 +81,53 @@
  * If one test fails, the program terminates itself.
  */
 
+static int test_utf8_dll( void )
+{
+    static const char name[] = "\xE6\xB5\x8B\xE8\xAF\x95" "dll.dll";
+    void *handle = dlopen( name, RTLD_LOCAL );
+    int (*function)( void );
+    Dl_info info;
+    const char *basename;
+    char *error;
+
+    if( !handle )
+    {
+        error = dlerror( );
+        printf( "ERROR\tCould not open UTF-8 DLL: %s\n", error ? error : "" );
+        RETURN_ERROR;
+    }
+
+    *(void **) (&function) = dlsym( handle, "function" );
+    if( !function || function( ) != 0 )
+    {
+        printf( "ERROR\tCould not call function in UTF-8 DLL\n" );
+        dlclose( handle );
+        RETURN_ERROR;
+    }
+
+    if( !dladdr( *(void **) (&function), &info ) || !info.dli_fname ||
+        info.dli_fbase != handle || handle != GetModuleHandleW( L"\x6D4B\x8BD5" L"dll.dll" ) )
+    {
+        printf( "ERROR\tUnexpected module for UTF-8 DLL export\n" );
+        dlclose( handle );
+        RETURN_ERROR;
+    }
+    basename = strrchr( info.dli_fname, '\\' );
+    if( !basename || strcmp( basename + 1, name ) )
+    {
+        printf( "ERROR\tUnexpected UTF-8 filename from dladdr\n" );
+        dlclose( handle );
+        RETURN_ERROR;
+    }
+    if( dlclose( handle ) )
+    {
+        printf( "ERROR\tCould not close UTF-8 DLL\n" );
+        RETURN_ERROR;
+    }
+    printf( "SUCCESS\tClosed UTF-8 DLL successfully\n" );
+    return 0;
+}
+
 int main()
 {
     void *global;
@@ -97,8 +145,20 @@ int main()
     char toolongfile[32767];
     DWORD code;
     char nonlibraryfile[MAX_PATH];
-    char bytename[sizeof("testdll2.dll")+4];
-    WCHAR widename[sizeof("testdll2.dll")+1];
+    static const struct {
+        const WCHAR *wide;
+        const char *bytes;
+    } names[] = {
+        { L"\x00E1\x4E2D\xD83D\xDE00testdll2.dll", "\xC3\xA1\xE4\xB8\xAD\xF0\x9F\x98\x80testdll2.dll" },
+        { L"\xD800-\xDC00testdll2.dll", "\xED\xA0\x80-\xED\xB0\x80testdll2.dll" }
+    };
+    static const char *invalid[] = {
+        "\x80\x80", "\xC0\x80", "\xC2/", "\xE0\x80\x80", "\xE2\x82",
+        "\xF0\x80\x80\x80", "\xF4\x90\x80\x80", "\xF5\x80\x80\x80",
+        "\xED\xA0\x80\xED\xB0\x80"
+    };
+    char message[512];
+    size_t i;
     DWORD length;
     HANDLE tempfile;
     DWORD dummy;
@@ -249,6 +309,9 @@ int main()
     }
     _close( fd );
 
+    if( test_utf8_dll( ) )
+        return 1;
+
     library2 = dlopen( "testdll2.dll", RTLD_GLOBAL );
     if( !library2 )
     {
@@ -259,54 +322,75 @@ int main()
     else
         printf( "SUCCESS\tOpened library2 globally: %p\n", library2 );
 
-    widename[0] = 0xE1; /* wide non-ASCII character mappable to most ANSI codepages */
-    wcscpy( widename+1, L"testdll2.dll" );
-    if( !CopyFileW( L"testdll2.dll", widename, FALSE ))
+    length = FormatMessageA( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                             NULL, ERROR_NO_UNICODE_TRANSLATION, MAKELANGID( LANG_NEUTRAL, SUBLANG_DEFAULT ),
+                             message, sizeof( message ), NULL );
+    if( !length )
     {
-        printf( "ERROR\tCould not copy file testdll2.dll: %lu\n", (unsigned long)GetLastError( ) );
+        printf( "ERROR\tCould not format translation error: %lu\n", (unsigned long)GetLastError( ) );
         RETURN_ERROR;
     }
-    else
-        printf( "SUCCESS\tCopied testdll2.dll to wide name %ls\n", widename );
-
-    ret = WideCharToMultiByte( CP_ACP, 0, widename, -1, bytename, sizeof( bytename ), NULL, NULL );
-    /* if we cannot convert widename to current codepage (used by _open() function), skip this test */
-    if( ret > 0 )
+    message[strcspn( message, "\r\n" )] = '\0';
+    for( i = 0; i < sizeof( invalid ) / sizeof( invalid[0] ); i++ )
     {
-        bytename[ret] = 0;
-
-        fd = _wopen( widename, _O_RDONLY | _O_BINARY );
-        if( fd < 0 )
+        library = dlopen( invalid[i], RTLD_GLOBAL );
+        error = dlerror( );
+        if( library || !error || !strstr( error, message ) )
         {
-            printf( "ERROR\tCould not open copied wide library2 file %ls: %s\n", widename, strerror( errno ) );
-            DeleteFileW( widename );
+            printf( "ERROR\tExpected translation error for invalid WTF-8 case %u\n", (unsigned)i );
             RETURN_ERROR;
         }
-        _close( fd );
+    }
 
-        fd = _open( bytename, _O_RDONLY | _O_BINARY );
-        if( fd < 0 )
+    for( i = 0; i < sizeof( names ) / sizeof( names[0] ); i++ )
+    {
+        Dl_info info;
+        void *symbol;
+        void *reopened;
+        const char *basename;
+
+        if( !CopyFileW( L"testdll2.dll", names[i].wide, TRUE ) )
         {
-            printf( "ERROR\tCould not open copied wide library2 file %s: %s\n", bytename, strerror( errno ) );
-            DeleteFileW( widename );
+            printf( "ERROR\tCould not copy testdll2.dll for case %u: %lu\n", (unsigned)i, (unsigned long)GetLastError( ) );
             RETURN_ERROR;
         }
-        _close( fd );
 
         dlclose( library2 );
-        library2 = dlopen( bytename, RTLD_GLOBAL );
+        library2 = dlopen( names[i].bytes, RTLD_GLOBAL );
         if( !library2 )
         {
             error = dlerror( );
-            printf( "ERROR\tCould not open copied wide library2 file %s globally: %s\n", bytename, error ? error : "" );
-            DeleteFileW( widename );
+            printf( "ERROR\tCould not load WTF-8 case %u: %s\n", (unsigned)i, error ? error : "" );
+            DeleteFileW( names[i].wide );
             RETURN_ERROR;
         }
-        else
-            printf( "SUCCESS\tOpened copied wide library2 file %s globally: %p\n", bytename, library2 );
 
+        symbol = dlsym( library2, "function2" );
+        if( !symbol || !dladdr( symbol, &info ) || !info.dli_fname )
+        {
+            printf( "ERROR\tCould not resolve module for WTF-8 case %u\n", (unsigned)i );
+            dlclose( library2 );
+            DeleteFileW( names[i].wide );
+            RETURN_ERROR;
+        }
+        basename = strrchr( info.dli_fname, '\\' );
+        reopened = dlopen( info.dli_fname, RTLD_GLOBAL );
+        if( !basename || strcmp( basename + 1, names[i].bytes ) || reopened != library2 )
+        {
+            printf( "ERROR\tFilename did not round-trip for WTF-8 case %u\n", (unsigned)i );
+            if( reopened )
+                dlclose( reopened );
+            dlclose( library2 );
+            DeleteFileW( names[i].wide );
+            RETURN_ERROR;
+        }
+        dlclose( reopened );
         dlclose( library2 );
-        DeleteFileW( widename );
+        if( !DeleteFileW( names[i].wide ) )
+        {
+            printf( "ERROR\tCould not delete WTF-8 case %u: %lu\n", (unsigned)i, (unsigned long)GetLastError( ) );
+            RETURN_ERROR;
+        }
 
         library2 = dlopen( "testdll2.dll", RTLD_GLOBAL );
         if( !library2 )
